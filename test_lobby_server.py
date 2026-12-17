@@ -1,0 +1,154 @@
+import base64
+import json
+import os
+import socket
+import struct
+import threading
+import unittest
+import urllib.request
+
+from lobby_server import Lobby, serve_client
+
+
+def client_frame(payload: bytes) -> bytes:
+    mask = os.urandom(4)
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack("!H", n)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack("!Q", n)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + mask + masked
+
+
+class WS:
+    def __init__(self, port, game="mk9pc"):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (f"GET /lobby?game={game} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+               "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += self.sock.recv(4096)
+        assert b"101" in data.split(b"\r\n", 1)[0], data
+        self.buf = data.split(b"\r\n\r\n", 1)[1]
+
+    def send(self, obj):
+        self.sock.sendall(client_frame(json.dumps(obj).encode()))
+
+    def _exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def recv(self):
+        first, second = self._exact(2)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._exact(8))[0]
+        return json.loads(self._exact(length).decode())
+
+    def recv_until(self, kind):
+        for _ in range(30):
+            msg = self.recv()
+            if msg.get("t") == kind:
+                return msg
+        raise AssertionError(f"no {kind}")
+
+    def close(self):
+        self.sock.close()
+
+
+class LobbyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lobby = Lobby()
+        cls.srv = socket.socket()
+        cls.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        cls.srv.bind(("127.0.0.1", 0))
+        cls.port = cls.srv.getsockname()[1]
+        cls.srv.listen(16)
+        cls.stop = False
+
+        def accept_loop():
+            while not cls.stop:
+                try:
+                    conn, addr = cls.srv.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve_client, args=(conn, addr, cls.lobby), daemon=True).start()
+
+        cls.thread = threading.Thread(target=accept_loop, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop = True
+        cls.srv.close()
+
+    def test_room_relay_quick_and_ice(self):
+        host = WS(self.port)
+        guest = WS(self.port)
+        try:
+            host.send({"t": "hello", "v": 2, "sub": True, "name": "Host1", "country": "IR"})
+            self.assertTrue(host.recv_until("me")["ok"])
+            host.recv_until("welcome")
+            guest.send({"t": "hello", "v": 2, "sub": True, "name": "Guest1", "country": "TR"})
+            self.assertTrue(guest.recv_until("me")["ok"])
+            guest.recv_until("welcome")
+
+            host.send({"t": "host", "room": "ABC234", "title": "test", "open": True,
+                       "mode": "fight", "status": "waiting"})
+            rooms = guest.recv_until("rooms")["rooms"]
+            self.assertEqual(rooms[0]["room"], "ABC234")
+
+            guest.send({"t": "quick", "mode": "fight"})
+            self.assertEqual(guest.recv_until("match")["room"], "ABC234")
+
+            guest.send({"t": "join", "room": "ABC234", "id": "g1"})
+            guest.send({"t": "sig", "room": "ABC234", "to": "host",
+                        "data": {"hi": {"name": "Guest1", "id": "g1"}}})
+            sig = host.recv_until("sig")
+            self.assertEqual(sig["data"]["hi"]["name"], "Guest1")
+
+            host.send({"t": "sig", "room": "ABC234", "to": "guest", "id": "g1",
+                       "data": {"welcome": {"name": "Host1"}}})
+            sig = guest.recv_until("sig")
+            self.assertEqual(sig["data"]["welcome"]["name"], "Host1")
+
+            guest.send({"t": "ping"})
+            self.assertEqual(guest.recv_until("pong")["t"], "pong")
+        finally:
+            host.close()
+            guest.close()
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/ice", timeout=5) as r:
+            ice = json.loads(r.read().decode())
+        self.assertTrue(ice[0]["urls"][0].startswith("stun:"))
+
+    def test_reserved_name(self):
+        c = WS(self.port)
+        try:
+            c.send({"t": "hello", "v": 2, "sub": True, "name": "lauta"})
+            me = c.recv_until("me")
+            self.assertFalse(me["ok"])
+            self.assertEqual(me["error"], "reserved")
+        finally:
+            c.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

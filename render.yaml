@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: mk9-lobby-erfan
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: "python -m py_compile lobby_server.py"
+    startCommand: "python lobby_server.py"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
