@@ -285,7 +285,7 @@ class Lobby:
                     client.send({"t": "error", "text": "room"})
                     return
                 old = self.rooms.get((client.game, code))
-                guests = old.guests if old and old.host is client else {}
+                guests = old.guests if old else {}  # host game restart = new conn, keep guests
                 room = Room(code=code, host=client, title=str(msg.get("title", ""))[:80],
                             open=bool(msg.get("open", True)), mode=str(msg.get("mode", "fight")),
                             status=str(msg.get("status", "waiting")), since=old.since if old else now_ms(),
