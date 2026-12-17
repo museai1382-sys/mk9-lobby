@@ -162,7 +162,8 @@ class LobbyTest(unittest.TestCase):
             host2 = WS(self.port)
             host2.send({"t":"hello","v":2,"sub":True,"name":"RestartHost","country":"IR"})
             me = host2.recv_until("me")
-            self.assertFalse(me["ok"]); self.assertEqual(me["error"], "token")
+            # Newest same-name connection takes over from the stale socket.
+            self.assertTrue(me["ok"]); self.assertEqual(me["error"], "")
             host2.recv_until("welcome")
             host2.send({"t":"host","room":"RST234","title":"t","open":True,"mode":"fight","status":"playing"})
             guest.send({"t":"sig","room":"RST234","to":"host","data":{"ice":"offer","from":"g-restart","s":123,"sdp":"x"}})

@@ -212,6 +212,31 @@ class Lobby:
         name, ok, error = self.validate_name(client, raw)
         with self.lock:
             client.wanted_name = name
+            if not ok and error == "token":
+                # A restarted game can reconnect while its previous lobby
+                # socket is still half-open. The stale same-name connection
+                # made the new profile show "token" and its room never
+                # registered, so guests got no room welcome. This private
+                # lobby has no account token; newest same-name connection
+                # takes over and the stale socket is closed.
+                duplicates = [c for c in self.clients if c is not client
+                              and c.game == client.game
+                              and c.name.lower() == name.lower()]
+                for stale in duplicates:
+                    self.clients.discard(stale)
+                    if stale.hosted_room:
+                        room = self.rooms.get((stale.game, stale.hosted_room))
+                        if room and room.host is stale:
+                            room.host = None
+                    try:
+                        stale.conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        stale.conn.close()
+                    except OSError:
+                        pass
+                ok, error = True, ""
             if ok:
                 client.name = name
             if country:
