@@ -110,6 +110,7 @@ class Client:
     addr: tuple
     game: str = "mk9pc"
     name: str = ""
+    wanted_name: str = ""
     country: str = ""
     sub: bool = True
     hosted_room: str = ""
@@ -138,13 +139,15 @@ class Client:
 @dataclass
 class Room:
     code: str
-    host: Client
+    host: Client | None
     title: str
     open: bool
     mode: str
     status: str
     since: int
     guests: dict[str, Client] = field(default_factory=dict)
+    pending_host: list[dict] = field(default_factory=list)
+    pending_guests: dict[str, list[dict]] = field(default_factory=dict)
 
 
 class Lobby:
@@ -166,6 +169,8 @@ class Lobby:
         out = []
         for (g, code), room in sorted(self.rooms.items(), key=lambda kv: kv[1].since):
             if g != game or not room.open:
+                continue
+            if room.host is None:
                 continue
             out.append({
                 "room": code,
@@ -205,6 +210,7 @@ class Lobby:
     def set_name(self, client: Client, raw: str, country: str = "") -> None:
         name, ok, error = self.validate_name(client, raw)
         with self.lock:
+            client.wanted_name = name
             if ok:
                 client.name = name
             if country:
@@ -231,10 +237,14 @@ class Lobby:
         with self.lock:
             self.clients.discard(client)
             if client.hosted_room:
-                self.rooms.pop((client.game, client.hosted_room), None)
+                room = self.rooms.get((client.game, client.hosted_room))
+                if room and room.host is client:
+                    # Host game restarts for the session: keep room/guests and
+                    # queue signaling until the new host connection re-hosts.
+                    room.host = None
             if client.guest_room:
                 room = self.rooms.get((client.game, client.guest_room))
-                if room:
+                if room and room.guests.get(client.guest_id) is client:
                     room.guests.pop(client.guest_id, None)
             self.broadcast_rooms(client.game)
             self.broadcast_online(client.game)
@@ -281,17 +291,47 @@ class Lobby:
                         c.send(line)
             elif t == "host":
                 code = str(msg.get("room", "")).upper()
-                if not ROOM_RE.match(code) or not client.name:
+                if not ROOM_RE.match(code) or not (client.name or client.wanted_name):
                     client.send({"t": "error", "text": "room"})
                     return
                 old = self.rooms.get((client.game, code))
-                guests = old.guests if old else {}  # host game restart = new conn, keep guests
+                # Session restart uses the same player name while the room's
+                # previous connection may still be registered. That made
+                # validate_name return "token", left client.name empty, and
+                # this host registration was rejected; ICE offers then went
+                # to the stale host or nowhere. Same-name re-host of the same
+                # room is a takeover by the restarted game.
+                if not client.name:
+                    same_room = old is not None and (
+                        old.host is None or old.host.name.lower() == client.wanted_name.lower())
+                    duplicate = [c for c in self.clients if c is not client
+                                 and c.game == client.game
+                                 and c.name.lower() == client.wanted_name.lower()]
+                    if not same_room and not duplicate:
+                        client.send({"t": "error", "text": "room"})
+                        return
+                    client.name = client.wanted_name
+                    for stale in duplicate:
+                        self.clients.discard(stale)
+                        try:
+                            stale.conn.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        try:
+                            stale.conn.close()
+                        except OSError:
+                            pass
+                guests = old.guests if old else {}
+                pending = old.pending_host if old else []
                 room = Room(code=code, host=client, title=str(msg.get("title", ""))[:80],
                             open=bool(msg.get("open", True)), mode=str(msg.get("mode", "fight")),
                             status=str(msg.get("status", "waiting")), since=old.since if old else now_ms(),
-                            guests=guests)
+                            guests=guests, pending_host=[],
+                            pending_guests=old.pending_guests if old else {})
                 self.rooms[(client.game, code)] = room
                 client.hosted_room = code
+                for queued in pending:
+                    client.send(queued)
                 self.broadcast_rooms(client.game)
             elif t == "unhost":
                 if client.hosted_room:
@@ -308,11 +348,17 @@ class Lobby:
                 client.guest_room = code
                 client.guest_id = gid
                 room = self.rooms.get((client.game, code))
+                if room is None and ROOM_RE.match(code):
+                    room = Room(code=code, host=None, title="", open=False,
+                                mode="fight", status="playing", since=now_ms())
+                    self.rooms[(client.game, code)] = room
                 if room and gid:
                     room.guests[gid] = client
+                    for queued in room.pending_guests.pop(gid, []):
+                        client.send(queued)
             elif t == "quick":
                 waiting = [r for (g, _), r in self.rooms.items()
-                           if g == client.game and r.open and r.status == "waiting" and r.host is not client]
+                           if g == client.game and r.host is not None and r.open and r.status == "waiting" and r.host is not client]
                 waiting.sort(key=lambda r: r.since)
                 client.send({"t": "match", "room": waiting[0].code if waiting else ""})
             elif t == "sig":
@@ -321,12 +367,21 @@ class Lobby:
                 if not room:
                     return
                 target = None
+                queued = {"t": "sig", "room": code, "data": msg.get("data")}
                 if msg.get("to") == "host":
                     target = room.host
+                    if target is None:
+                        room.pending_host.append(queued)
+                        del room.pending_host[:-64]
                 elif msg.get("to") == "guest":
-                    target = room.guests.get(str(msg.get("id", "")))
+                    gid = str(msg.get("id", ""))
+                    target = room.guests.get(gid)
+                    if target is None and gid:
+                        pending = room.pending_guests.setdefault(gid, [])
+                        pending.append(queued)
+                        del pending[:-64]
                 if target is not None and target is not client:
-                    target.send({"t": "sig", "room": code, "data": msg.get("data")})
+                    target.send(queued)
 
 
 def read_http_head(conn: socket.socket) -> tuple[str, dict[str, str]]:

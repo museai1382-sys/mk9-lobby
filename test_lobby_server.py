@@ -149,6 +149,31 @@ class LobbyTest(unittest.TestCase):
         finally:
             c.close()
 
+    def test_host_restart_same_name_queued_offer(self):
+        host = WS(self.port); guest = WS(self.port); host2 = None
+        try:
+            host.send({"t":"hello","v":2,"sub":True,"name":"RestartHost","country":"IR"})
+            self.assertTrue(host.recv_until("me")["ok"]); host.recv_until("welcome")
+            guest.send({"t":"hello","v":2,"sub":True,"name":"RestartGuest","country":"IR"})
+            self.assertTrue(guest.recv_until("me")["ok"]); guest.recv_until("welcome")
+            host.send({"t":"host","room":"RST234","title":"t","open":True,"mode":"fight","status":"waiting"})
+            guest.recv_until("rooms")
+            guest.send({"t":"join","room":"RST234","id":"g-restart"})
+            host2 = WS(self.port)
+            host2.send({"t":"hello","v":2,"sub":True,"name":"RestartHost","country":"IR"})
+            me = host2.recv_until("me")
+            self.assertFalse(me["ok"]); self.assertEqual(me["error"], "token")
+            host2.recv_until("welcome")
+            host2.send({"t":"host","room":"RST234","title":"t","open":True,"mode":"fight","status":"playing"})
+            guest.send({"t":"sig","room":"RST234","to":"host","data":{"ice":"offer","from":"g-restart","s":123,"sdp":"x"}})
+            sig = host2.recv_until("sig")
+            self.assertEqual(sig["data"]["ice"], "offer")
+            host2.send({"t":"sig","room":"RST234","to":"guest","id":"g-restart","data":{"ice":"answer","s":123,"sdp":"y"}})
+            self.assertEqual(guest.recv_until("sig")["data"]["ice"], "answer")
+        finally:
+            guest.close()
+            if host2: host2.close()
+
 
 if __name__ == "__main__":
     unittest.main()
