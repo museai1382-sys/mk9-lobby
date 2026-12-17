@@ -193,5 +193,46 @@ class LobbyTest(unittest.TestCase):
             host.close(); guest.close()
 
 
+    def test_quick_marks_playing_and_skips_2v2(self):
+        host = WS(self.port); seeker = WS(self.port); seeker2 = WS(self.port)
+        try:
+            host.send({"t":"hello","v":2,"sub":True,"name":"QuickHost","country":"IR"})
+            host.recv_until("me"); host.recv_until("welcome")
+            host.send({"t":"host","room":"QCK234","title":"2v2 \u00b7 Sala de QuickHost","open":True,"mode":"fight","status":"waiting"})
+            seeker.send({"t":"hello","v":2,"sub":True,"name":"QuickSeek","country":"IR"})
+            seeker.recv_until("me"); seeker.recv_until("welcome")
+            seeker.send({"t":"quick","mode":"fight"})
+            self.assertEqual(seeker.recv_until("match")["room"], "")
+            host.send({"t":"host","room":"QCK234","title":"Sala de QuickHost","open":True,"mode":"fight","status":"waiting"})
+            seeker.send({"t":"quick","mode":"fight"})
+            self.assertEqual(seeker.recv_until("match")["room"], "QCK234")
+            seeker2.send({"t":"hello","v":2,"sub":True,"name":"QuickSeek2","country":"IR"})
+            seeker2.recv_until("me"); seeker2.recv_until("welcome")
+            seeker2.send({"t":"quick","mode":"fight"})
+            self.assertEqual(seeker2.recv_until("match")["room"], "")
+        finally:
+            host.close(); seeker.close(); seeker2.close()
+
+    def test_stranger_sig_dropped(self):
+        host = WS(self.port); stranger = WS(self.port)
+        try:
+            host.send({"t":"hello","v":2,"sub":True,"name":"SigHost","country":"IR"})
+            host.recv_until("me"); host.recv_until("welcome")
+            host.send({"t":"host","room":"SIG234","title":"t","open":True,"mode":"fight","status":"waiting"})
+            stranger.send({"t":"hello","v":2,"sub":True,"name":"Stranger1","country":"IR"})
+            stranger.recv_until("me"); stranger.recv_until("welcome")
+            stranger.send({"t":"sig","room":"SIG234","to":"host","data":{"room":"start"}})
+            host.sock.settimeout(0.7)
+            got = []
+            try:
+                while True:
+                    got.append(host.recv())
+            except (socket.timeout, TimeoutError):
+                pass
+            self.assertFalse(any(m.get("t") == "sig" for m in got), got)
+        finally:
+            host.close(); stranger.close()
+
+
 if __name__ == "__main__":
     unittest.main()

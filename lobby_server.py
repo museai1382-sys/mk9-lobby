@@ -53,9 +53,10 @@ def encode_frame(payload: bytes, opcode: int = 1) -> bytes:
 
 
 class FrameReader:
-    def __init__(self, conn: socket.socket):
+    def __init__(self, conn: socket.socket, initial: bytes = b"", on_ping=None):
         self.conn = conn
-        self.buf = bytearray()
+        self.buf = bytearray(initial)
+        self.on_ping = on_ping
 
     def _read_exact(self, n: int) -> bytes:
         while len(self.buf) < n:
@@ -86,12 +87,19 @@ class FrameReader:
             if masked:
                 for i in range(len(data)):
                     data[i] ^= mask[i % 4]
+            if not masked:
+                # RFC 6455: a server must close on an unmasked client frame
+                raise ConnectionError("unmasked client frame")
             if opcode == 8:  # close
                 return None
-            if opcode == 9:  # ping -> pong handled by caller via exception type
-                raise PingFrame(bytes(data))
+            if opcode == 9:  # ping: answer without losing fragment state
+                if self.on_ping:
+                    self.on_ping(bytes(data))
+                continue
             if opcode == 10:
                 continue
+            if opcode not in (0, 1, 2):
+                raise ConnectionError("bad opcode")
             payload += data
             if len(payload) > MAX_MESSAGE:
                 raise ConnectionError("message too large")
@@ -118,21 +126,62 @@ class Client:
     guest_id: str = ""
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     msg_times: list[float] = field(default_factory=list)
+    chat_times: list[float] = field(default_factory=list)
     pending_host_msg: dict | None = None
+    outbox: list[bytes] = field(default_factory=list)
+    outbox_cv: threading.Condition = field(default_factory=threading.Condition)
+    sender_started: bool = False
+    closed: bool = False
+
+    def _sender(self) -> None:
+        while True:
+            with self.outbox_cv:
+                while not self.outbox and not self.closed:
+                    self.outbox_cv.wait(timeout=30)
+                if self.closed and not self.outbox:
+                    return
+                frame = self.outbox.pop(0)
+            try:
+                with self.send_lock:
+                    self.conn.sendall(frame)
+            except OSError:
+                self.closed = True
+                try:
+                    self.conn.close()
+                except OSError:
+                    pass
+                return
+
+    def _enqueue(self, frame: bytes) -> bool:
+        if self.closed:
+            return False
+        with self.outbox_cv:
+            if len(self.outbox) > 512:
+                return False  # slow consumer: drop rather than block everyone
+            self.outbox.append(frame)
+            if not self.sender_started:
+                self.sender_started = True
+                threading.Thread(target=self._sender, daemon=True).start()
+            self.outbox_cv.notify()
+        return True
 
     def send(self, obj: dict) -> bool:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        try:
-            with self.send_lock:
-                self.conn.sendall(encode_frame(data))
-            return True
-        except OSError:
-            return False
+        return self._enqueue(encode_frame(data))
 
     def send_pong(self, payload: bytes) -> None:
+        self._enqueue(encode_frame(payload, opcode=10))
+
+    def close(self) -> None:
+        self.closed = True
+        with self.outbox_cv:
+            self.outbox_cv.notify_all()
         try:
-            with self.send_lock:
-                self.conn.sendall(encode_frame(payload, opcode=10))
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.conn.close()
         except OSError:
             pass
 
@@ -149,6 +198,7 @@ class Room:
     guests: dict[str, Client] = field(default_factory=dict)
     pending_host: list[dict] = field(default_factory=list)
     pending_guests: dict[str, list[dict]] = field(default_factory=dict)
+    touched: float = field(default_factory=time.monotonic)
 
 
 class Lobby:
@@ -228,14 +278,7 @@ class Lobby:
                         room = self.rooms.get((stale.game, stale.hosted_room))
                         if room and room.host is stale:
                             room.host = None
-                    try:
-                        stale.conn.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    try:
-                        stale.conn.close()
-                    except OSError:
-                        pass
+                    stale.close()
                 ok, error = True, ""
             if ok:
                 client.name = name
@@ -275,20 +318,38 @@ class Lobby:
             self.broadcast_rooms(client.game)
             self.broadcast_online(client.game)
 
-    def rate_limited(self, client: Client) -> bool:
+    def cleanup(self) -> None:
+        # Hostless rooms are kept for a session restart, not forever:
+        # expire them (and guest-only/profile rooms) after 10 idle minutes
+        # so pending queues and room codes cannot leak without bound.
+        now = time.monotonic()
+        dead = [key for key, room in self.rooms.items()
+                if room.host is None and now - room.touched > 600]
+        for key in dead:
+            self.rooms.pop(key, None)
+
+    def rate_limited(self, client: Client, kind: str) -> bool:
         now = time.monotonic()
         client.msg_times = [t for t in client.msg_times if now - t < 10]
         client.msg_times.append(now)
-        return len(client.msg_times) > 120
+        if kind == "chat":
+            client.chat_times = [t for t in client.chat_times if now - t < 10]
+            client.chat_times.append(now)
+            return len(client.chat_times) > 20
+        # sig carries ICE candidates, room pings (3 s), avatar transfers:
+        # a generous ceiling that still bounds a flooding client
+        return len(client.msg_times) > 600
 
     def handle(self, client: Client, msg: dict) -> None:
         if not isinstance(msg, dict):
             return
         t = msg.get("t")
-        if self.rate_limited(client):
-            client.send({"t": "error", "text": "slow"})
+        if self.rate_limited(client, t):
+            if t == "chat":
+                client.send({"t": "error", "text": "slow"})
             return
         with self.lock:
+            self.cleanup()
             if t == "hello":
                 client.sub = bool(msg.get("sub", True))
                 self.set_name(client, msg.get("name", ""), msg.get("country", ""))
@@ -353,19 +414,19 @@ class Lobby:
                     client.name = client.wanted_name
                     for stale in duplicate:
                         self.clients.discard(stale)
-                        try:
-                            stale.conn.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                        try:
-                            stale.conn.close()
-                        except OSError:
-                            pass
+                        stale.close()
+                if (old is not None and old.host is not None
+                        and old.host is not client
+                        and old.host.name.lower() != client.name.lower()):
+                    # another connected player owns this room code
+                    client.send({"t": "error", "text": "room"})
+                    return
                 guests = old.guests if old else {}
                 pending = old.pending_host if old else []
                 room = Room(code=code, host=client, title=str(msg.get("title", ""))[:80],
-                            open=bool(msg.get("open", True)), mode=str(msg.get("mode", "fight")),
-                            status=str(msg.get("status", "waiting")), since=old.since if old else now_ms(),
+                            open=bool(msg.get("open", True)), mode=str(msg.get("mode", "fight"))[:16],
+                            status=("playing" if msg.get("status") == "playing" else "waiting"),
+                            since=old.since if old else now_ms(),
                             guests=guests, pending_host=[],
                             pending_guests=old.pending_guests if old else {})
                 self.rooms[(client.game, code)] = room
@@ -375,36 +436,77 @@ class Lobby:
                 self.broadcast_rooms(client.game)
             elif t == "unhost":
                 if client.hosted_room:
-                    self.rooms.pop((client.game, client.hosted_room), None)
+                    room = self.rooms.get((client.game, client.hosted_room))
+                    # a stale connection must not delete the room its
+                    # restarted successor now hosts
+                    if room is not None and room.host is client:
+                        self.rooms.pop((client.game, client.hosted_room), None)
                     client.hosted_room = ""
                     self.broadcast_rooms(client.game)
             elif t == "join":
                 code = str(msg.get("room", "")).upper()
                 gid = str(msg.get("id", ""))[:32]
-                if client.guest_room and client.guest_room != code:
+                if code and not ROOM_RE.match(code):
+                    return
+                if client.guest_room and (client.guest_room != code
+                                          or client.guest_id != gid):
                     old = self.rooms.get((client.game, client.guest_room))
-                    if old:
+                    if old and old.guests.get(client.guest_id) is client:
                         old.guests.pop(client.guest_id, None)
                 client.guest_room = code
                 client.guest_id = gid
+                if not code:
+                    return  # leaving the room (join "" / "")
                 room = self.rooms.get((client.game, code))
-                if room is None and ROOM_RE.match(code):
+                if room is None:
                     room = Room(code=code, host=None, title="", open=False,
                                 mode="fight", status="playing", since=now_ms())
                     self.rooms[(client.game, code)] = room
-                if room and gid:
+                room.touched = time.monotonic()
+                if gid:
+                    existing = room.guests.get(gid)
+                    if (existing is not None and existing is not client
+                            and existing.name.lower() != client.name.lower()):
+                        return  # guest id already held by another player
                     room.guests[gid] = client
                     for queued in room.pending_guests.pop(gid, []):
                         client.send(queued)
             elif t == "quick":
+                # 1v1 quick match: the longest-waiting open room, never a
+                # 2v2 ("2v2 · ") or King of the Hill ("KOTH · ") room, and
+                # the room given out is marked playing (room.cpp expects
+                # this) so it is not handed to a second seeker as well.
+                mode = str(msg.get("mode", "fight"))
                 waiting = [r for (g, _), r in self.rooms.items()
-                           if g == client.game and r.host is not None and r.open and r.status == "waiting" and r.host is not client]
+                           if g == client.game and r.host is not None and r.open
+                           and r.status == "waiting" and r.host is not client
+                           and r.mode == mode
+                           and not r.title.startswith("2v2 \u00b7 ")
+                           and not r.title.startswith("KOTH \u00b7 ")]
                 waiting.sort(key=lambda r: r.since)
-                client.send({"t": "match", "room": waiting[0].code if waiting else ""})
+                if waiting:
+                    waiting[0].status = "playing"
+                    waiting[0].touched = time.monotonic()
+                    client.send({"t": "match", "room": waiting[0].code})
+                    self.broadcast_rooms(client.game)
+                else:
+                    client.send({"t": "match", "room": ""})
             elif t == "sig":
                 code = str(msg.get("room", "")).upper()
                 room = self.rooms.get((client.game, code))
                 if not room:
+                    return
+                room.touched = time.monotonic()
+                data = msg.get("data")
+                # Room control and ICE signaling only from the room's own
+                # host/guests: knowing a code must not let a stranger forge
+                # ready/start/bye or ICE offers. Profile-card messages
+                # ("pf") are the exception: the asker is not a member of
+                # the profile room it asks (profiles.cpp).
+                is_pf = isinstance(data, dict) and "pf" in data
+                is_member = (room.host is client
+                             or client in room.guests.values())
+                if not is_pf and not is_member:
                     return
                 target = None
                 queued = {"t": "sig", "room": code, "data": msg.get("data")}
@@ -424,28 +526,29 @@ class Lobby:
                     target.send(queued)
 
 
-def read_http_head(conn: socket.socket) -> tuple[str, dict[str, str]]:
+def read_http_head(conn: socket.socket) -> tuple[str, dict[str, str], bytes]:
     data = bytearray()
     while b"\r\n\r\n" not in data and len(data) < 65536:
         chunk = conn.recv(4096)
         if not chunk:
             raise ConnectionError("closed")
         data += chunk
-    head = data.split(b"\r\n\r\n", 1)[0].decode("iso-8859-1", "replace")
+    head_bytes, _, leftover = bytes(data).partition(b"\r\n\r\n")
+    head = head_bytes.decode("iso-8859-1", "replace")
     lines = head.split("\r\n")
     headers = {}
     for line in lines[1:]:
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
-    return lines[0], headers
+    return lines[0], headers, leftover
 
 
 def serve_client(conn: socket.socket, addr, lobby: Lobby) -> None:
     client = None
     try:
         conn.settimeout(90)
-        request_line, headers = read_http_head(conn)
+        request_line, headers, leftover = read_http_head(conn)
         parts = request_line.split(" ")
         if len(parts) < 2:
             return
@@ -476,13 +579,9 @@ def serve_client(conn: socket.socket, addr, lobby: Lobby) -> None:
         conn.sendall(response.encode("ascii"))
         client = Client(conn=conn, addr=addr, game=game)
         lobby.add_client(client)
-        reader = FrameReader(conn)
+        reader = FrameReader(conn, initial=leftover, on_ping=client.send_pong)
         while True:
-            try:
-                text = reader.read_message()
-            except PingFrame as ping:
-                client.send_pong(ping.payload)
-                continue
+            text = reader.read_message()
             if text is None:
                 break
             try:
@@ -495,6 +594,7 @@ def serve_client(conn: socket.socket, addr, lobby: Lobby) -> None:
     finally:
         if client is not None:
             lobby.remove_client(client)
+            client.close()
         try:
             conn.close()
         except OSError:
