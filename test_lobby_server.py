@@ -174,6 +174,23 @@ class LobbyTest(unittest.TestCase):
             guest.close()
             if host2: host2.close()
 
+    def test_host_before_hello(self):
+        host = WS(self.port); guest = WS(self.port)
+        try:
+            # Game sender thread can flush queued host registration before hello.
+            host.send({"t":"host","room":"BEF234","title":"t","open":True,"mode":"fight","status":"playing"})
+            host.send({"t":"hello","v":2,"sub":True,"name":"EarlyHost","country":"IR"})
+            self.assertTrue(host.recv_until("me")["ok"]); host.recv_until("welcome")
+            guest.send({"t":"hello","v":2,"sub":True,"name":"EarlyGuest","country":"IR"})
+            self.assertTrue(guest.recv_until("me")["ok"])
+            rooms = guest.recv_until("welcome")["rooms"]
+            self.assertIn("BEF234", [r["room"] for r in rooms])
+            guest.send({"t":"join","room":"BEF234","id":"g-early"})
+            guest.send({"t":"sig","room":"BEF234","to":"host","data":{"ice":"offer","from":"g-early","s":7,"sdp":"x"}})
+            self.assertEqual(host.recv_until("sig")["data"]["ice"], "offer")
+        finally:
+            host.close(); guest.close()
+
 
 if __name__ == "__main__":
     unittest.main()

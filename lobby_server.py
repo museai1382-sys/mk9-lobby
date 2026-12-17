@@ -118,6 +118,7 @@ class Client:
     guest_id: str = ""
     send_lock: threading.Lock = field(default_factory=threading.Lock)
     msg_times: list[float] = field(default_factory=list)
+    pending_host_msg: dict | None = None
 
     def send(self, obj: dict) -> bool:
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -267,8 +268,16 @@ class Lobby:
                 client.sub = bool(msg.get("sub", True))
                 self.set_name(client, msg.get("name", ""), msg.get("country", ""))
                 self.welcome(client)
+                if client.pending_host_msg is not None:
+                    pending = client.pending_host_msg
+                    client.pending_host_msg = None
+                    self.handle(client, pending)
             elif t == "name":
                 self.set_name(client, msg.get("name", ""), msg.get("country", ""))
+                if client.pending_host_msg is not None:
+                    pending = client.pending_host_msg
+                    client.pending_host_msg = None
+                    self.handle(client, pending)
             elif t == "sub":
                 client.sub = bool(msg.get("sub", msg.get("on", True)))
             elif t == "ping":
@@ -291,8 +300,14 @@ class Lobby:
                         c.send(line)
             elif t == "host":
                 code = str(msg.get("room", "")).upper()
-                if not ROOM_RE.match(code) or not (client.name or client.wanted_name):
+                if not ROOM_RE.match(code):
                     client.send({"t": "error", "text": "room"})
+                    return
+                if not (client.name or client.wanted_name):
+                    # The game queues host registration before connecting; its
+                    # sender thread can flush it before the hello that carries
+                    # the player name. Keep it and apply after hello/name.
+                    client.pending_host_msg = dict(msg)
                     return
                 old = self.rooms.get((client.game, code))
                 # Session restart uses the same player name while the room's
